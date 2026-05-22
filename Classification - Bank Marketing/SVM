@@ -1,0 +1,450 @@
+{
+  "nbformat": 4,
+  "nbformat_minor": 0,
+  "metadata": {
+    "colab": {
+      "provenance": []
+    },
+    "kernelspec": {
+      "name": "python3",
+      "display_name": "Python 3"
+    },
+    "language_info": {
+      "name": "python"
+    }
+  },
+  "cells": [
+    {
+      "cell_type": "markdown",
+      "source": [
+        "# **Support Vector Machines for Imbalanced Classification**\n",
+        "\n",
+        "This notebook demonstrates the application of Support Vector Machines (SVM) for handling an imbalanced banking marketing dataset. The goal is to predict whether a client will subscribe to a term deposit ('y' variable) based on various client attributes and campaign information.\n",
+        "\n",
+        "Key aspects covered:\n",
+        "1. **Data Exploration & Preprocessing**: Understanding class imbalance (7.88:1 ratio), handling missing values, and feature engineering.\n",
+        "2. **SVM Implementation**: Building baseline SVM with RBF kernel and exploring strategies to address class imbalance.\n",
+        "3. **Class Imbalance Strategies**:\n",
+        "   - Class weighting adjustments with different decision thresholds\n",
+        "   - SMOTE oversampling to generate synthetic minority class samples\n",
+        "4. **Performance Evaluation**: Using confusion matrices, classification reports, and ROC AUC scores to properly assess model performance on imbalanced data.\n",
+        "\n",
+        "Note: The 'duration' feature is intentionally removed to prevent data leakage, as it's only known after a call is completed and would artificially improve predictive performance."
+      ],
+      "metadata": {
+        "id": "2Mbq33q1orYW"
+      }
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 1,
+      "metadata": {
+        "id": "Ktg9clL7Srf_"
+      },
+      "outputs": [],
+      "source": [
+        "# Import necessary libraries\n",
+        "import pandas as pd\n",
+        "import numpy as np\n",
+        "from sklearn.model_selection import train_test_split, GridSearchCV, StratifiedKFold\n",
+        "from sklearn.preprocessing import StandardScaler, OneHotEncoder\n",
+        "from sklearn.compose import ColumnTransformer\n",
+        "from sklearn.pipeline import Pipeline\n",
+        "from sklearn.impute import SimpleImputer\n",
+        "from sklearn.svm import SVC, LinearSVC\n",
+        "from sklearn.metrics import classification_report, confusion_matrix, roc_auc_score, precision_recall_curve, auc\n",
+        "from sklearn.preprocessing import LabelEncoder\n",
+        "import matplotlib.pyplot as plt\n",
+        "import seaborn as sns\n",
+        "from sklearn.calibration import CalibratedClassifierCV\n",
+        "\n",
+        "# Import imbalanced-learn library components\n",
+        "from imblearn.pipeline import Pipeline as ImbPipeline\n",
+        "from imblearn.over_sampling import SMOTE, ADASYN, BorderlineSMOTE\n",
+        "from imblearn.under_sampling import RandomUnderSampler, TomekLinks, NearMiss\n",
+        "from imblearn.combine import SMOTETomek, SMOTEENN\n",
+        "from imblearn.ensemble import BalancedBaggingClassifier\n",
+        "\n",
+        "RANDOM_STATE = 42"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "#######################################\n",
+        "# PART 1: Data Loading and Exploration\n",
+        "#######################################\n",
+        "\n",
+        "# Load data\n",
+        "print(\"Loading and preparing data...\")\n",
+        "df = pd.read_csv(\"train.csv\", sep=';')\n",
+        "\n",
+        "# Show basic dataset information and class distribution\n",
+        "print(f\"Dataset shape: {df.shape}\")\n",
+        "print(f\"Class distribution:\\n{df['y'].value_counts()}\")\n",
+        "print(f\"Class imbalance ratio: {df['y'].value_counts().iloc[0] / df['y'].value_counts().iloc[1]:.2f}:1\")\n",
+        "\n",
+        "# Drop 'duration' to avoid data leakage\n",
+        "# Duration is known only after the call is complete, so it would leak information about the outcome\n",
+        "df = df.drop(columns=['duration'])"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "3hPr35w8WlJ9",
+        "outputId": "5fe12917-2dac-4637-b4de-4152737987f7"
+      },
+      "execution_count": 2,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Loading and preparing data...\n",
+            "Dataset shape: (41188, 21)\n",
+            "Class distribution:\n",
+            "y\n",
+            "no     36548\n",
+            "yes     4640\n",
+            "Name: count, dtype: int64\n",
+            "Class imbalance ratio: 7.88:1\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "#######################################\n",
+        "# PART 2: Data Preprocessing\n",
+        "#######################################\n",
+        "\n",
+        "# Handle binary categorical columns\n",
+        "for col in ['default', 'housing', 'loan']:\n",
+        "    df[col] = df[col].replace('unknown', pd.NA)\n",
+        "    df[col] = df[col].map({'yes': 1, 'no': 0})\n",
+        "\n",
+        "# Define column groups\n",
+        "numeric_features = df.select_dtypes(include=['int64', 'float64']).columns.tolist()\n",
+        "if 'y' in numeric_features:\n",
+        "    numeric_features.remove('y')  # Remove target from features\n",
+        "nominal_features = ['job', 'marital', 'education', 'contact', 'month', 'day_of_week', 'poutcome']\n",
+        "binary_features = ['default', 'housing', 'loan']\n",
+        "\n",
+        "# Create feature transformers\n",
+        "numeric_transformer = Pipeline(steps=[\n",
+        "    (\"imputer\", SimpleImputer(strategy=\"median\")),  # Changed to median which is more robust to outliers\n",
+        "    (\"scaler\", StandardScaler())  # SVM requires feature scaling\n",
+        "])\n",
+        "\n",
+        "nominal_transformer = Pipeline(steps=[\n",
+        "    (\"imputer\", SimpleImputer(strategy=\"most_frequent\")),  # Fill missing with mode\n",
+        "    (\"onehot\", OneHotEncoder(handle_unknown=\"ignore\", sparse_output=False))  # One-hot encode categoricals\n",
+        "])\n",
+        "\n",
+        "binary_transformer = Pipeline(steps=[\n",
+        "    (\"imputer\", SimpleImputer(strategy=\"most_frequent\"))  # Fill missing binary values with mode\n",
+        "])\n",
+        "\n",
+        "# Combine all preprocessors\n",
+        "preprocessor = ColumnTransformer(transformers=[\n",
+        "    (\"num\", numeric_transformer, numeric_features),\n",
+        "    (\"nom\", nominal_transformer, nominal_features),\n",
+        "    (\"bin\", binary_transformer, binary_features)\n",
+        "])\n",
+        "\n",
+        "# Prepare features and target\n",
+        "X = df.drop(columns=['y'])\n",
+        "le = LabelEncoder()\n",
+        "y = le.fit_transform(df['y'])  # Convert yes/no to 1/0\n",
+        "\n",
+        "# Split data preserving class distribution\n",
+        "X_train, X_test, y_train, y_test = train_test_split(\n",
+        "    X, y, test_size=0.2, random_state=RANDOM_STATE, stratify=y\n",
+        ")\n",
+        "\n",
+        "print(f\"Training set shape: {X_train.shape}, with {sum(y_train)} positive samples ({sum(y_train)/len(y_train)*100:.2f}%)\")\n",
+        "print(f\"Test set shape: {X_test.shape}, with {sum(y_test)} positive samples ({sum(y_test)/len(y_test)*100:.2f}%)\")\n"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "Jb56JJCyWs7M",
+        "outputId": "889afcc2-8769-4196-b551-7364fe144047"
+      },
+      "execution_count": 3,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Training set shape: (32950, 19), with 3712 positive samples (11.27%)\n",
+            "Test set shape: (8238, 19), with 928 positive samples (11.26%)\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "**1- Baseline SVM:** Achieves good accuracy (90%) but poor recall for the minority class (25%), showing the classic imbalanced data problem."
+      ],
+      "metadata": {
+        "id": "VUz8_LZtp7ua"
+      }
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "#######################################\n",
+        "# PART 4: Baseline SVM Model\n",
+        "#######################################\n",
+        "\n",
+        "print(\"\\n--- Baseline Model: Standard SVM with RBF Kernel ---\")\n",
+        "# For SVM, we need calibrated probabilities to use different thresholds later\n",
+        "# We also need to use a fast approximation of SVM for large datasets\n",
+        "svm_pipeline = Pipeline(steps=[\n",
+        "    ('preprocessing', preprocessor),\n",
+        "    ('classifier', SVC(kernel='rbf',\n",
+        "                      C=1.0,\n",
+        "                      gamma='scale',\n",
+        "                      probability=True,  # Enable probability estimates\n",
+        "                      class_weight=None,  # No class weighting yet\n",
+        "                      random_state=RANDOM_STATE))\n",
+        "])\n",
+        "\n",
+        "svm_pipeline.fit(X_train, y_train)\n",
+        "y_pred_svm = svm_pipeline.predict(X_test)\n",
+        "\n",
+        "print(\"Baseline SVM Performance:\")\n",
+        "print(confusion_matrix(y_test, y_pred_svm))\n",
+        "print(classification_report(y_test, y_pred_svm))\n",
+        "\n",
+        "# ROC AUC score\n",
+        "y_proba_svm = svm_pipeline.predict_proba(X_test)[:, 1]\n",
+        "roc_auc = roc_auc_score(y_test, y_proba_svm)\n",
+        "print(f\"ROC AUC Score: {roc_auc:.4f}\")"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "IvzuIoP8W38e",
+        "outputId": "255bb9f0-7376-4e80-fe28-404597d4c134"
+      },
+      "execution_count": 4,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "\n",
+            "--- Baseline Model: Standard SVM with RBF Kernel ---\n",
+            "Baseline SVM Performance:\n",
+            "[[7212   98]\n",
+            " [ 699  229]]\n",
+            "              precision    recall  f1-score   support\n",
+            "\n",
+            "           0       0.91      0.99      0.95      7310\n",
+            "           1       0.70      0.25      0.36       928\n",
+            "\n",
+            "    accuracy                           0.90      8238\n",
+            "   macro avg       0.81      0.62      0.66      8238\n",
+            "weighted avg       0.89      0.90      0.88      8238\n",
+            "\n",
+            "ROC AUC Score: 0.7056\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "**2- SVM with Class Weighting:** Improved minority class detection with balanced weights and threshold tuning. A threshold of 0.3 gives the best F1-score (0.52) for the positive class with significantly better recall (58%)."
+      ],
+      "metadata": {
+        "id": "HPZNHBoBqEYu"
+      }
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "#######################################\n",
+        "# PART 5: SVM with Class Weighting\n",
+        "#######################################\n",
+        "\n",
+        "print(\"\\n--- Approach 1: SVM with Class Weighting ---\")\n",
+        "# Use class_weight='balanced' to automatically adjust weights inversely proportional to class frequencies\n",
+        "svm_weighted_pipeline = Pipeline(steps=[\n",
+        "    ('preprocessing', preprocessor),\n",
+        "    ('classifier', SVC(\n",
+        "        kernel='rbf',\n",
+        "        C=1.0,\n",
+        "        gamma='scale',\n",
+        "        probability=True,\n",
+        "        class_weight='balanced',  # Use balanced class weights\n",
+        "        random_state=RANDOM_STATE\n",
+        "    ))\n",
+        "])\n",
+        "\n",
+        "svm_weighted_pipeline.fit(X_train, y_train)\n",
+        "y_probs_weighted = svm_weighted_pipeline.predict_proba(X_test)[:, 1]\n",
+        "\n",
+        "# Try different thresholds\n",
+        "print(\"Evaluating with different decision thresholds:\")\n",
+        "for thresh in [0.3, 0.4, 0.5]:\n",
+        "    y_pred = (y_probs_weighted >= thresh).astype(int)\n",
+        "    print(f\"\\nThreshold = {thresh}\")\n",
+        "    print(confusion_matrix(y_test, y_pred))\n",
+        "    print(classification_report(y_test, y_pred))"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "QEgZJ4eAW8_g",
+        "outputId": "6362d0df-f170-4978-fbef-b8cb575ca302"
+      },
+      "execution_count": 5,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "\n",
+            "--- Approach 1: SVM with Class Weighting ---\n",
+            "Evaluating with different decision thresholds:\n",
+            "\n",
+            "Threshold = 0.3\n",
+            "[[6681  629]\n",
+            " [ 386  542]]\n",
+            "              precision    recall  f1-score   support\n",
+            "\n",
+            "           0       0.95      0.91      0.93      7310\n",
+            "           1       0.46      0.58      0.52       928\n",
+            "\n",
+            "    accuracy                           0.88      8238\n",
+            "   macro avg       0.70      0.75      0.72      8238\n",
+            "weighted avg       0.89      0.88      0.88      8238\n",
+            "\n",
+            "\n",
+            "Threshold = 0.4\n",
+            "[[6899  411]\n",
+            " [ 508  420]]\n",
+            "              precision    recall  f1-score   support\n",
+            "\n",
+            "           0       0.93      0.94      0.94      7310\n",
+            "           1       0.51      0.45      0.48       928\n",
+            "\n",
+            "    accuracy                           0.89      8238\n",
+            "   macro avg       0.72      0.70      0.71      8238\n",
+            "weighted avg       0.88      0.89      0.89      8238\n",
+            "\n",
+            "\n",
+            "Threshold = 0.5\n",
+            "[[7247   63]\n",
+            " [ 866   62]]\n",
+            "              precision    recall  f1-score   support\n",
+            "\n",
+            "           0       0.89      0.99      0.94      7310\n",
+            "           1       0.50      0.07      0.12       928\n",
+            "\n",
+            "    accuracy                           0.89      8238\n",
+            "   macro avg       0.69      0.53      0.53      8238\n",
+            "weighted avg       0.85      0.89      0.85      8238\n",
+            "\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "**3- SMOTE + SVM:** Further improves the ROC AUC score to 0.7695 (from 0.7056 baseline), with good recall (56%) for the minority class."
+      ],
+      "metadata": {
+        "id": "ip6SPFajqRfl"
+      }
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "#######################################\n",
+        "# PART 7: SVM with SMOTE\n",
+        "#######################################\n",
+        "\n",
+        "print(\"\\n--- Approach 3: SMOTE Oversampling + SVM ---\")\n",
+        "\n",
+        "X_train_feat = X_train\n",
+        "y_train_feat = y_train\n",
+        "\n",
+        "# Using SMOTE to generate synthetic samples of the minority class\n",
+        "smote_pipeline = ImbPipeline(steps=[\n",
+        "    ('preprocessing', preprocessor),  # Use enhanced features\n",
+        "    ('smote', SMOTE(random_state=RANDOM_STATE)),\n",
+        "    ('classifier', SVC(kernel='rbf', C=1.0, gamma='scale', probability=True, random_state=RANDOM_STATE))\n",
+        "])\n",
+        "\n",
+        "# Train\n",
+        "smote_pipeline.fit(X_train_feat, y_train_feat)\n",
+        "\n",
+        "# Test\n",
+        "# Define X_test_feat if not already defined\n",
+        "X_test_feat = X_test  # Replace with your enhanced features if different\n",
+        "y_test_feat = y_test\n",
+        "\n",
+        "y_pred_smote = smote_pipeline.predict(X_test_feat)\n",
+        "print(\"SMOTE + SVM Performance:\")\n",
+        "print(confusion_matrix(y_test_feat, y_pred_smote))\n",
+        "print(classification_report(y_test_feat, y_pred_smote))\n",
+        "\n",
+        "y_probs_smote = smote_pipeline.predict_proba(X_test_feat)[:, 1]\n",
+        "roc_auc_smote = roc_auc_score(y_test_feat, y_probs_smote)\n",
+        "print(f\"ROC AUC Score: {roc_auc_smote:.4f}\")"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "ql8ZQuv2XESz",
+        "outputId": "a0790ec9-4b1c-4ea7-e6c7-8bce66376a1e"
+      },
+      "execution_count": 11,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "\n",
+            "--- Approach 3: SMOTE Oversampling + SVM ---\n",
+            "SMOTE + SVM Performance:\n",
+            "[[6644  666]\n",
+            " [ 406  522]]\n",
+            "              precision    recall  f1-score   support\n",
+            "\n",
+            "           0       0.94      0.91      0.93      7310\n",
+            "           1       0.44      0.56      0.49       928\n",
+            "\n",
+            "    accuracy                           0.87      8238\n",
+            "   macro avg       0.69      0.74      0.71      8238\n",
+            "weighted avg       0.89      0.87      0.88      8238\n",
+            "\n",
+            "ROC AUC Score: 0.7695\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "source": [
+        "As an end , While we've achieved some improvements through class weighting and SMOTE techniques, the results highlight that SVMs aren't particularly well-suited for highly imbalanced classification problems like this one.\n",
+        "Despite our efforts with multiple approaches, the models still struggle to achieve an optimal balance between precision and recall for the minority class. This limitation stems from SVM's fundamental objective of finding a maximum-margin hyperplane, which becomes biased toward the majority class in imbalanced settings."
+      ],
+      "metadata": {
+        "id": "W8klGd8nr3z4"
+      }
+    }
+  ]
+}
